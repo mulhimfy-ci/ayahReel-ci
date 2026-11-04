@@ -1,0 +1,147 @@
+name: iOS TestFlight
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: commit
+        required: true
+      version:
+        description: version shown in TestFlight
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-release
+  cancel-in-progress: false
+
+env:
+  APP_STORE_APPLE_ID: '6794389870'
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 100
+    env:
+      APP_STORE_CONNECT_KEY_IDENTIFIER: ${{ secrets.ASC_KEY_ID }}
+      APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.ASC_KEY_P8 }}
+      CERTIFICATE_PRIVATE_KEY: ${{ secrets.CERTIFICATE_PRIVATE_KEY }}
+      XCODE_APP: /Applications/Xcode_27.2.app
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Mulhimfy/ayahReel
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.APP_DEPLOY_KEY }}
+          persist-credentials: false
+      - name: Version
+        id: flutter
+        run: |
+          set -euo pipefail
+          printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "version is x.y.z." >&2; exit 1; }
+          v=$(bash tool/check_flutter_version.sh)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s "$XCODE_APP"
+          xcodebuild -version
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ steps.flutter.outputs.version }}
+          channel: stable
+          cache: true
+      - name: Fetch signing certificate and provisioning profiles
+        run: |
+          set -euo pipefail
+          KEY_FILE="$RUNNER_TEMP/cert.key"
+          printf '%s\n' "$CERTIFICATE_PRIVATE_KEY" |
+            perl -pe 's/\r//g; s/^\xEF\xBB\xBF//' > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          openssl rsa -in "$KEY_FILE" -check -noout -passin pass:
+          CERTIFICATE_PRIVATE_KEY="$(cat "$KEY_FILE")"
+          export CERTIFICATE_PRIVATE_KEY
+          pipx install codemagic-cli-tools
+          keychain initialize
+          for id in com.ayahReel.app com.ayahReel.app.AyahWidget; do
+            app-store-connect fetch-signing-files "$id" \
+              --type IOS_APP_STORE \
+              --certificate-key=@env:CERTIFICATE_PRIVATE_KEY
+          done
+          keychain add-certificates
+          xcode-project use-profiles
+          test -f "$HOME/export_options.plist"
+      - name: Build number
+        id: number
+        run: |
+          set -euo pipefail
+          only_number() {
+            local v
+            v=$(printf '%s' "$1" | tr -d '[:space:]')
+            case "$v" in
+              '' | *[!0-9]*) printf '0' ;;
+              *) printf '%s' "$v" ;;
+            esac
+          }
+          TF=$(only_number "$(app-store-connect get-latest-testflight-build-number "$APP_STORE_APPLE_ID" 2>/dev/null || true)")
+          AS=$(only_number "$(app-store-connect get-latest-app-store-build-number "$APP_STORE_APPLE_ID" 2>/dev/null || true)")
+          LATEST=$(( TF > AS ? TF : AS ))
+          [ "$LATEST" != 0 ] || { echo "Apple named no earlier build." >&2; exit 1; }
+          echo "Latest build: $LATEST. This is build $(( LATEST + 1 ))."
+          echo "build=$(( LATEST + 1 ))" >> "$GITHUB_OUTPUT"
+      - name: Native parts
+        run: |
+          if [ -f tool/ios_native_pods.sh ]; then bash tool/ios_native_pods.sh; fi
+      - name: Build IPA
+        env:
+          BUILD: ${{ steps.number.outputs.build }}
+          WORDS_KEY: ${{ secrets.WORDS_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p symbols
+          flutter build ipa --release --build-name="$VERSION" --build-number="$BUILD" \
+            --export-options-plist="$HOME/export_options.plist" \
+            --obfuscate --split-debug-info="$PWD/symbols" \
+            --dart-define=WORDS_KEY="$WORDS_KEY" \
+            > release.log 2>&1 || { echo 'build: failed (the sealed log says why)'; exit 1; }
+          IPA=$(ls build/ios/ipa/*.ipa | head -1)
+          PLIST=$(unzip -Z1 "$IPA" | grep -E '^Payload/[^/]+\.app/Info\.plist$' | head -1)
+          unzip -p "$IPA" "$PLIST" > Info.plist
+          echo "$(plutil -extract CFBundleShortVersionString raw -o - Info.plist) ($(plutil -extract CFBundleVersion raw -o - Info.plist))"
+      - name: Upload to TestFlight
+        run: |
+          set -euo pipefail
+          app-store-connect publish --path build/ios/ipa/*.ipa > upload.log 2>&1 ||
+            { echo 'upload: failed (the sealed log says why)'; exit 1; }
+          echo "upload: ok"
+      - name: Blank secrets out of the logs
+        if: always()
+        env:
+          WORDS_KEY: ${{ secrets.WORDS_KEY }}
+          REDACT_VARS: >-
+            APP_STORE_CONNECT_KEY_IDENTIFIER APP_STORE_CONNECT_ISSUER_ID
+            APP_STORE_CONNECT_PRIVATE_KEY CERTIFICATE_PRIVATE_KEY WORDS_KEY
+        run: python3 tool/redact_logs.py release.log upload.log Info.plist
+      - name: Seal
+        if: always()
+        env:
+          K: ${{ secrets.AR_ARTIFACT_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$K" ] || { echo "No AR_ARTIFACT_KEY: nothing kept." >&2; exit 1; }
+          mkdir -p out
+          for f in release.log upload.log Info.plist symbols; do
+            [ -e "$f" ] && cp -R "$f" out/ || true
+          done
+          tar czf - -C out . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+            -pass env:K -out sealed.bin
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sealed
+          path: sealed.bin
+          retention-days: 30
+          if-no-files-found: ignore
