@@ -1,0 +1,93 @@
+name: Flutter tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: commit
+        required: true
+      only:
+        description: part
+        required: false
+        default: ''
+
+concurrency:
+  group: flutter-test-${{ inputs.ref }}-${{ inputs.only }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(inputs.only != '' && '["analyze", "only"]' || '["analyze", "1", "2", "3", "4", "5"]') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Mulhimfy/ayahReel
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.APP_DEPLOY_KEY }}
+          persist-credentials: false
+      - if: hashFiles('listen_ref.txt') != ''
+        uses: ./.github/actions/listen-engine
+        with:
+          deploy-key: ${{ secrets.LISTEN_DEPLOY_KEY }}
+      - name: Flutter version
+        id: flutter
+        run: |
+          v=$(bash tool/check_flutter_version.sh)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ steps.flutter.outputs.version }}
+          channel: stable
+          cache: true
+      - name: Get packages
+        run: mkdir -p out && flutter pub get > out/pub.txt 2>&1
+      - name: Analyze
+        if: matrix.part == 'analyze'
+        run: |
+          if flutter analyze --no-pub > out/analyze.txt 2>&1; then echo "analyze: clean"
+          else echo "analyze: $(grep -cE '^ *(error|warning|info) ' out/analyze.txt) issues"; exit 1; fi
+      - name: Test
+        if: matrix.part != 'analyze'
+        env:
+          PART: ${{ matrix.part }}
+          ONLY: ${{ inputs.only }}
+        run: |
+          set -o pipefail
+          case "$ONLY" in *[!a-z0-9_]*) echo "part?"; exit 1;; esac
+          if [ -n "$ONLY" ]; then
+            find test -maxdepth 1 -name "*${ONLY}*_test.dart" > out/files.txt
+          else
+            find test -name '*_test.dart' -printf '%s %p\n' | sort -k1,1nr -k2 \
+              | awk -v p="$PART" '{ k = (NR - 1) % 10; if ((k < 5 ? k + 1 : 10 - k) == p) print $2 }' \
+              > out/files.txt
+          fi
+          [ -s out/files.txt ] || { echo "no test files" >&2; exit 1; }
+          status=0
+          xargs flutter test --no-pub < out/files.txt > out/test.txt 2>&1 || status=$?
+          grep -oE '[0-9]+ tests passed|Some tests failed' out/test.txt | tail -1 || true
+          exit $status
+      - name: Seal
+        if: always()
+        env:
+          K: ${{ secrets.AR_ARTIFACT_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$K" ] || { echo "No AR_ARTIFACT_KEY: nothing kept." >&2; exit 1; }
+          mkdir -p out
+          tar czf - -C out . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+            -pass env:K -out sealed.bin
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sealed-${{ matrix.part }}
+          path: sealed.bin
+          retention-days: 7
+          if-no-files-found: ignore
